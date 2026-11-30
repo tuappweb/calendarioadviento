@@ -120,6 +120,41 @@
     }
     /* Samsung Internet respeta el diseño oscuro propio solo si la página responde a prefers-color-scheme */
     @media (prefers-color-scheme: dark) { :root { color-scheme: dark; } html, body, #contenedorIframe { background: var(--fondo); } }
+
+    /* ---------- Grabadora de notas de voz ----------
+       Apps Script no deja usar el micrófono dentro de su marco; esta página sí puede,
+       así que el editor del calendario le pide grabar aquí y recibe el audio. */
+    #grabadora {
+      position: fixed; inset: 0; z-index: 30;
+      display: grid; place-items: center; padding: 20px;
+      background: rgba(20, 10, 22, .78);
+      font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    }
+    #grabadora[hidden] { display: none; }
+    .grab-tarjeta {
+      box-sizing: border-box; width: 100%; max-width: 340px; text-align: center;
+      background: #FBF3E6; color: #3A1E26; border-radius: 22px; padding: 26px 22px 20px;
+      outline: 2px solid #D9A441; outline-offset: -8px; box-shadow: 0 20px 50px rgba(0, 0, 0, .5);
+    }
+    .grab-titulo { margin: 0; font-family: Georgia, 'Times New Roman', serif; font-style: italic; font-weight: 700; font-size: 24px; color: #8E1E2B; }
+    .grab-sub { margin: 2px 0 14px; font-size: 14px; color: #7A5A62; }
+    .grab-reloj { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 14px; }
+    .grab-boton {
+      width: 78px; height: 78px; border-radius: 50%; border: 5px solid #E9DCCB; background: #fff;
+      display: inline-grid; place-items: center; cursor: pointer; padding: 0;
+    }
+    .grab-boton span { width: 46px; height: 46px; border-radius: 50%; background: #C8323F; transition: all .2s ease; }
+    .grab-boton.grabando span { width: 28px; height: 28px; border-radius: 6px; }
+    .grab-boton.grabando { animation: grabLatido 1.2s ease-in-out infinite; }
+    @keyframes grabLatido { 50% { box-shadow: 0 0 0 10px rgba(200, 50, 63, .18); } }
+    .grab-boton:focus-visible, .grab-tarjeta button:focus-visible { outline: 3px solid #D9A441; outline-offset: 3px; }
+    .grab-estado { min-height: 20px; margin: 12px 0 6px; font-size: 14px; color: #5A3A40; }
+    #grabPrevia { width: 100%; margin-top: 4px; }
+    .grab-acciones { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
+    .grab-acciones button { border: 0; border-radius: 999px; padding: 11px 18px; font: inherit; font-weight: 700; cursor: pointer; }
+    .grab-principal { background: #C8323F; color: #fff; }
+    .grab-secundario { background: #E9DCCB; color: #3A1E26; }
+    @media (prefers-reduced-motion: reduce) { .grab-boton.grabando { animation: none; } }
   </style>
 </head>
 <body>
@@ -131,6 +166,21 @@
       allowfullscreen
       allow="fullscreen; clipboard-write; web-share; autoplay; microphone"
     ></iframe>
+  </div>
+
+  <div id="grabadora" hidden role="dialog" aria-modal="true" aria-labelledby="grabTitulo">
+    <div class="grab-tarjeta">
+      <p class="grab-titulo" id="grabTitulo">Nota de voz</p>
+      <p class="grab-sub" id="grabDia"></p>
+      <div class="grab-reloj" id="grabReloj" aria-live="off">0:00</div>
+      <button type="button" class="grab-boton" id="grabBoton" aria-label="Grabar"><span></span></button>
+      <p class="grab-estado" id="grabEstado" role="status"></p>
+      <audio id="grabPrevia" controls hidden></audio>
+      <div class="grab-acciones">
+        <button type="button" class="grab-principal" id="grabUsar" hidden>Usar esta grabación</button>
+        <button type="button" class="grab-secundario" id="grabCancelar">Cancelar</button>
+      </div>
+    </div>
   </div>
 
   <div id="inicio" role="status" aria-label="Cargando el calendario">
@@ -249,6 +299,125 @@
       if (w) { try { w.opener = null; } catch (e) {} }
       else location.href = d.url;   // si se bloqueó la ventana nueva, se abre en esta misma
     });
+
+    // ---- Grabadora de notas de voz para el editor del calendario ----
+    // El editor (dentro del iframe de Apps Script) no puede usar el micrófono: Google no le da ese permiso
+    // a su marco. Esta página sí puede. El editor envía "adviento-grabar"; aquí se graba y se le devuelve
+    // el audio como archivo ("adviento-audio"). Solo se atienden pedidos del calendario de Apps Script.
+    (function () {
+      const caja = document.getElementById('grabadora');
+      const boton = document.getElementById('grabBoton');
+      const reloj = document.getElementById('grabReloj');
+      const estado = document.getElementById('grabEstado');
+      const previa = document.getElementById('grabPrevia');
+      const usar = document.getElementById('grabUsar');
+      const cancelar = document.getElementById('grabCancelar');
+      const MAX_SEGUNDOS = 300;
+      let fuente = null, origen = null;
+      let rec = null, stream = null, trozos = [], audio = null, urlPrevia = null, tic = null, corte = null;
+
+      function tipoGrabacion() {
+        if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+        for (const t of ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']) {
+          if (MediaRecorder.isTypeSupported(t)) return t;
+        }
+        return '';
+      }
+
+      function apagarMicrofono() {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        stream = null;
+        clearInterval(tic); clearTimeout(corte);
+      }
+
+      function limpiar() {
+        if (rec && rec.state === 'recording') { rec.onstop = null; rec.stop(); }
+        rec = null;
+        apagarMicrofono();
+        audio = null;
+        if (urlPrevia) { URL.revokeObjectURL(urlPrevia); urlPrevia = null; }
+        previa.removeAttribute('src'); previa.hidden = true;
+        usar.hidden = true;
+        reloj.textContent = '0:00';
+        boton.classList.remove('grabando');
+        boton.setAttribute('aria-label', 'Grabar');
+      }
+
+      function avisar(tipo) {
+        if (!fuente) return;
+        try { fuente.postMessage({ tipo: tipo }, origen); } catch (e) {}
+      }
+
+      function cerrar() {
+        limpiar();
+        caja.hidden = true;
+        fuente = null; origen = null;
+      }
+
+      window.addEventListener('message', ev => {
+        const d = ev.data;
+        if (!d || d.tipo !== 'adviento-grabar' || !esDelCalendario(ev, false)) return;
+        fuente = ev.source; origen = ev.origin;
+        avisar('adviento-grabadora-abierta');
+        limpiar();
+        const dia = Number(d.dia);
+        document.getElementById('grabDia').textContent = dia >= 1 && dia <= 31 ? 'Para el día ' + dia : '';
+        estado.textContent = (navigator.mediaDevices && window.MediaRecorder)
+          ? 'Toca el botón para empezar a grabar.'
+          : 'Este navegador no permite grabar. Usa la opción de subir un archivo.';
+        caja.hidden = false;
+        boton.focus();
+      });
+
+      boton.addEventListener('click', async () => {
+        if (rec && rec.state === 'recording') { rec.stop(); return; }
+        if (!navigator.mediaDevices || !window.MediaRecorder) return;
+        limpiar();
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (e) {
+          estado.textContent = 'No se pudo usar el micrófono. Revisa que el navegador tenga permiso para este sitio.';
+          return;
+        }
+        const tipo = tipoGrabacion();
+        trozos = [];
+        rec = tipo ? new MediaRecorder(stream, { mimeType: tipo, audioBitsPerSecond: 64000 }) : new MediaRecorder(stream);
+        rec.ondataavailable = e => { if (e.data && e.data.size) trozos.push(e.data); };
+        rec.onstop = () => {
+          apagarMicrofono();
+          const mime = ((rec && rec.mimeType) || tipo || 'audio/webm').split(';')[0];
+          audio = new Blob(trozos, { type: mime });
+          urlPrevia = URL.createObjectURL(audio);
+          previa.src = urlPrevia; previa.hidden = false;
+          usar.hidden = !audio.size;
+          boton.classList.remove('grabando');
+          boton.setAttribute('aria-label', 'Volver a grabar');
+          estado.textContent = audio.size ? 'Escúchala. Si te gusta, úsala; si no, vuelve a grabar.' : 'La grabación quedó vacía. Intenta de nuevo.';
+        };
+        rec.start(1000);
+        const inicio = Date.now();
+        boton.classList.add('grabando');
+        boton.setAttribute('aria-label', 'Detener');
+        estado.textContent = 'Grabando… toca de nuevo para detener (máximo 5 minutos).';
+        tic = setInterval(() => {
+          const s = Math.floor((Date.now() - inicio) / 1000);
+          reloj.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+        }, 250);
+        corte = setTimeout(() => { if (rec && rec.state === 'recording') rec.stop(); }, MAX_SEGUNDOS * 1000);
+      });
+
+      usar.addEventListener('click', () => {
+        if (!audio || !fuente) return;
+        try { fuente.postMessage({ tipo: 'adviento-audio', blob: audio }, origen); }
+        catch (e) { estado.textContent = 'No se pudo enviar la grabación. Intenta de nuevo.'; return; }
+        cerrar();
+      });
+
+      cancelar.addEventListener('click', () => { avisar('adviento-audio-cancelado'); cerrar(); });
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !caja.hidden) { avisar('adviento-audio-cancelado'); cerrar(); }
+      });
+    })();
   </script>
 
 </body>
